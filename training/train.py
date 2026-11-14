@@ -377,7 +377,8 @@ def main():
     ap.add_argument("--hard-eb", type=float, default=0.0, help="share of injections that are near-equal-minima binaries")
     ap.add_argument("--init", help="start from these weights (fine-tuning)")
     ap.add_argument("--hard-neg", type=float, default=0.6, help="share of a binary's negatives at its P/2 or 2P")
-    ap.add_argument("--encoder", choices=["bins", "points"], default="bins", help="points = learned per-bin encoder")
+    ap.add_argument("--encoder", choices=["bins", "points", "former"], default="bins",
+                    help="points = learned per-bin encoder; former = transformer over the phase bins (--blocks = layers)")
     a = ap.parse_args()
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -402,6 +403,10 @@ def main():
     if a.encoder == "points":
         from nn_periodogram.models import PointBinNet
         model = PointBinNet(views=VIEWS, width=a.width, dilations=((1, 2, 4, 8) * 4)[:a.blocks]).to(device)
+    elif a.encoder == "former":
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from arch_models import PeriodsFormer
+        model = PeriodsFormer(views=VIEWS, width=a.width, layers=a.blocks).to(device)
     else:
         model = PeriodsNet(views=VIEWS, width=a.width, dilations=((1, 2, 4, 8) * 4)[:a.blocks]).to(device)
     if a.init:
