@@ -43,6 +43,18 @@ def stars_from_shards(data, split, per_shard, seed):
                          np.asarray(d["err"][off[i]:off[i + 1]], float)), r["freq"]
 
 
+def stars_from_synth(path, split, n, seed):
+    """Generated stars (exact periods in the shard's meta), n drawn at random from the split."""
+    rng = np.random.default_rng(seed + 7)
+    meta = json.load(open(f"{path}_meta.json"))
+    rows = [i for i, r in enumerate(meta) if r["split"] == split]
+    rng.shuffle(rows)
+    d = mapped(path); off = d["offsets"]; name = Path(path).name
+    for i in rows[:n]:
+        yield name, (np.asarray(d["time"][off[i]:off[i + 1]], float), np.asarray(d["mag"][off[i]:off[i + 1]], float),
+                     np.asarray(d["err"][off[i]:off[i + 1]], float)), 1 / meta[i]["period"]
+
+
 def stars_from_sample(path):
     d = dict(np.load(path)); meta = json.loads(str(d["meta"])); off = d["offsets"]
     for i, r in enumerate(meta):
@@ -53,11 +65,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data"); ap.add_argument("--split", default="train"); ap.add_argument("--per-shard", type=int, default=3000)
     ap.add_argument("--sample"); ap.add_argument("--out", required=True); ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--shape", action="store_true", help="append light-curve-shape numbers to the scalars")
+    ap.add_argument("--synth", help="generated shard (path without .npz) whose stars are added after the real ones")
+    ap.add_argument("--synth-n", type=int, default=0)
     ap.add_argument("--weights"); ap.add_argument("--device", default="cuda"); ap.add_argument("--limit", type=int)
     a = ap.parse_args()
     device = torch.device(a.device)
     net = P._model(hub.DEFAULT, device, a.weights)
+    P.SHAPE = a.shape
     source = stars_from_sample(a.sample) if a.sample else stars_from_shards(a.data, a.split, a.per_shard, a.seed)
+    if a.synth and a.synth_n:
+        import itertools
+        source = itertools.chain(source, stars_from_synth(a.synth, a.split, a.synth_n, a.seed))
     EMB, SC, REL, MASK, LAB, SRC, FT, FR = [], [], [], [], [], [], [], []
     t0, n = time.time(), 0
     for name, (t, m, e), f_true in source:

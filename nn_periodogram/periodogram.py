@@ -486,6 +486,34 @@ def relation_matrix(freqs, df):
     return R
 
 
+SHAPE = False      # experiments: append light-curve-shape numbers to the ranker's scalars
+
+
+def shape_numbers(t, m, e, f, K=4):
+    """9 shape numbers of a 4-harmonic weighted Fourier fit at frequency f."""
+    w = 1 / np.clip(e, 1e-3, None) ** 2
+    ph = 2 * np.pi * f * (t - t.min())
+    X = np.column_stack([np.ones_like(t)] + [g(k * ph) for k in range(1, K + 1) for g in (np.cos, np.sin)])
+    sw = np.sqrt(w); A = X * sw[:, None]
+    beta, *_ = np.linalg.lstsq(A, m * sw, rcond=None)
+    res = m - X @ beta; dof = max(len(t) - X.shape[1], 1)
+    s2 = np.sum(w * res ** 2) / dof
+    try:
+        cov = np.linalg.inv(A.T @ A) * s2
+    except np.linalg.LinAlgError:
+        cov = np.full((X.shape[1],) * 2, np.nan)
+    a = beta[1::2]; b = beta[2::2]
+    amp = np.hypot(a, b); phi = np.arctan2(-b, a)
+    err1 = np.sqrt(max((cov[1, 1] + cov[2, 2]) / 2, 1e-12)) if np.isfinite(cov[1, 1]) else 1.0
+    grid = np.linspace(0, 1, 200, endpoint=False)
+    curve = sum(a[k] * np.cos(2 * np.pi * (k + 1) * grid) + b[k] * np.sin(2 * np.pi * (k + 1) * grid) for k in range(K))
+    rise = ((np.argmax(curve) - np.argmin(curve)) % 200) / 200.0
+    p21 = (phi[1] - 2 * phi[0]) % (2 * np.pi); p31 = (phi[2] - 3 * phi[0]) % (2 * np.pi)
+    a1 = max(amp[0], 1e-6)
+    return [amp[1] / a1, amp[2] / a1, np.cos(p21), np.sin(p21), np.cos(p31), np.sin(p31),
+            np.log10(a1 / err1), np.log10(max(np.ptp(curve), 1e-4)), rise]
+
+
 def shortlist_features(t, m, e, freqs, faps, powers, fmin, df, net, device, tta=None):
     """Inputs of the candidate ranker for a shortlist (freqs, their fold FAPs): the network's
     fold summaries (TTA-averaged), per-candidate scalars and pairwise relations. Used both to
@@ -501,6 +529,11 @@ def shortlist_features(t, m, e, freqs, faps, powers, fmin, df, net, device, tta=
     scalar = np.stack([np.log10(fa), np.log(fa / (1 - fa)), at("ls"), at("mhls"), np.log10(freqs),
                        np.log10(freqs * span), np.arange(len(freqs)) / 10.0,
                        np.full(len(freqs), np.log10(len(t)))], 1).astype(np.float32)
+    if SHAPE:
+        tt, mm, ee = (np.asarray(x, float) for x in (t, m, e))
+        shp = np.array([shape_numbers(tt, mm, ee, f) for f in freqs], np.float32)
+        shp[:, :2] = np.clip(shp[:, :2], 0, 5)
+        scalar = np.concatenate([scalar, np.nan_to_num(shp, nan=0.0, posinf=0.0, neginf=0.0)], 1)
     return {"emb": emb.astype(np.float32), "scalar": scalar, "rel": relation_matrix(np.asarray(freqs), df),
             "freqs": np.asarray(freqs, float)}
 

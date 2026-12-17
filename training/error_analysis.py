@@ -71,6 +71,7 @@ def job(args):
             r = CandidateRanker(n_emb=st["inp.1.weight"].shape[1] - st["scalar_mean"].shape[0],
                                 n_scalar=st["scalar_mean"].shape[0])
             r.load_state_dict(st); net.ranker = r.eval()
+            P.SHAPE = st["scalar_mean"].shape[0] > 8          # ranker trained with the shape numbers
     d, meta = DATA
     off = d["offsets"]
     t, m, e = (d[k][off[i]:off[i + 1]].astype(float) for k in ("time", "mag", "err"))

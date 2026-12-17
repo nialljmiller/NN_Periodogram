@@ -75,6 +75,10 @@ class Shard:
         is_eb_shard = any(k in Path(path).name for k in ("_ecl", "_eb", "_dpv"))
         self.binary = np.array([is_eb_shard or str(meta[i].get("cls", "")).upper().rstrip(":") in eb_classes
                                 for i in keep], bool)
+        puls = ("RR", "DSCT", "HADS", "CEP", "T2CEP", "ACEP", "CW", "BLAP", "SXPHE")
+        is_puls_shard = any(k in Path(path).name for k in ("_rrlyr", "_cep", "_dsct", "_t2cep", "_acep"))
+        self.pulsator = np.array([is_puls_shard or str(meta[i].get("cls", "")).upper().rstrip(":").startswith(puls)
+                                  for i in keep], bool)
 
     def __len__(self):
         return len(self.t)
@@ -141,13 +145,32 @@ def signal(shape, phase, rng):
 
 HARMONICS = (2.0, 0.5, 3.0, 1 / 3, 2 / 3, 1.5)
 
+SHAPES = None      # set from --shapes: library of phase profiles (sorted by period) for injections
+SHAPE_FRAC = 0.0   # set from --shape-frac: share of (non-quasi) injections whose shape comes from SHAPES
+SHAPE_NEAR = 100   # a library shape is drawn among the SHAPE_NEAR nearest in log period to the injected period
+
+
+def library_signal(f_true, phase, rng):
+    """Shape from the --shapes library at a period near 1/f_true, random phase offset, peak-to-peak 2
+    (as the built-in shapes), in magnitudes (brighter = negative)."""
+    prof, logp = SHAPES
+    k = int(np.searchsorted(logp, -math.log10(f_true)))
+    j = int(np.clip(k + rng.integers(-SHAPE_NEAR, SHAPE_NEAR + 1), 0, len(logp) - 1))
+    row = prof[j]; n = len(row)
+    u = ((phase + rng.uniform()) % 1) * n - 0.5
+    i = np.floor(u).astype(np.int64); w = u - i
+    y = (1 - w) * row[i % n] + w * row[(i + 1) % n]
+    return 2.0 * (y - row.mean())
+
 
 HARD_EB = 0.0      # set from --hard-eb: share of injections that are binaries with near-equal minima
+HARD_PULS = 0.0    # set from --hard-puls: share of a pulsator's negatives at its own 2P
+HARD_PULS_SRC = "synth"   # set from --hard-puls-src: which pulsators get them (synth, real or all)
 HARD_NEG = 0.6     # set from --hard-neg: share of a binary's negatives at its own P/2 or 2P
 EB_SHAPES = ("eb", "ew", "eb_equal")
 
 
-def negative_freq(f_true, span, rng, harmonics=False, binary=False):
+def negative_freq(f_true, span, rng, harmonics=False, binary=False, pulsator=False):
     """A wrong frequency for a star whose true frequency is f_true (nan for none).
 
     With harmonics=True (only where the truth is exact: injections and the
@@ -158,6 +181,9 @@ def negative_freq(f_true, span, rng, harmonics=False, binary=False):
     if HARD_EB and binary and harmonics and np.isfinite(f_true) and rng.uniform() < HARD_NEG:
         # binaries: the fold at P/2 (eclipses stacked) and at 2P are the hard cases
         return f_true * (2.0 if rng.uniform() < 0.6 else 0.5) + rng.uniform(-0.05, 0.05) / span
+    if pulsator and harmonics and np.isfinite(f_true) and rng.uniform() < HARD_PULS:
+        # pulsators: the fold at 2P (two identical cycles, like a contact binary) is the hard case
+        return f_true * 0.5 + rng.uniform(-0.05, 0.05) / span
     if harmonics and np.isfinite(f_true) and rng.uniform() < 0.25:
         return f_true * HARMONICS[rng.integers(len(HARMONICS))] + rng.uniform(-0.05, 0.05) / span
     for _ in range(100):
@@ -246,6 +272,9 @@ def inject(t, m, rng):
         shape = rng.choice(["sine", "fourier"])
     elif HARD_EB and rng.uniform() < HARD_EB:
         shape = rng.choice(["ew", "eb_equal"])
+    elif SHAPES is not None and rng.uniform() < SHAPE_FRAC:
+        INJECTED[0] = "library"
+        return m + amp * library_signal(f_true, phase % 1, rng), f_true
     else:
         shape = rng.choice(["sine", "rr", "eb", "fourier"])
     INJECTED[0] = shape
@@ -255,22 +284,29 @@ def inject(t, m, rng):
 INJECTED = [None]   # shape of the last injection (read by batch_arrays)
 
 
-def batch_arrays(reals, quiet, B, rng):
+def batch_arrays(reals, quiet, B, rng, synth=None, synth_frac=0.0):
     """Mix per example (positives ~half):
       35%  real variable from any survey, at its verified period or a wrong one
       30%  signal injected into a quiet VVV star (real noise and systematics)
       20%  signal injected into synthetic noise on the cadence/errors of a random star
            from any survey (Kepler, Gaia, OGLE, ... sampling)
       15%  pure noise (quiet star or synthetic red noise / trend / outliers): negatives only
+    synth (a Shard of generated light curves, e.g. LC_DDPM) takes this share of the 50% injected-signal
+    examples (synth_frac 0.5 = as many generated as injected stars, 1 = generated stars replace injections).
     """
     times, mags, errs, freqs, labels = [], [], [], [], []
     for _ in range(B):
-        positive = rng.uniform() < 0.5
+        positive = rng.uniform() < 0.5; pulsator = False
         src = rng.uniform()
         if src < 0.35:
             real = reals[rng.integers(len(reals))]
             i = rng.integers(len(real)); t, m, e = real.t[i], real.m[i], real.e[i]; f_true = 1 / real.period[i]
             exact = real.trusted; binary = bool(real.binary[i])
+            pulsator = HARD_PULS_SRC in ("real", "all") and bool(real.pulsator[i])
+        elif src < 0.85 and synth is not None and rng.uniform() < synth_frac:
+            i = rng.integers(len(synth)); t, m, e = synth.t[i], synth.m[i], synth.e[i]
+            f_true = 1 / synth.period[i]; exact = True; binary = bool(synth.binary[i])
+            pulsator = HARD_PULS_SRC in ("synth", "all") and bool(synth.pulsator[i])
         elif src < 0.65:
             i = rng.integers(len(quiet)); t, e = quiet.t[i], quiet.e[i]
             m, f_true = inject(t, quiet.m[i].astype(float), rng); exact = True; binary = INJECTED[0] in EB_SHAPES
@@ -291,7 +327,7 @@ def batch_arrays(reals, quiet, B, rng):
                 real = reals[rng.integers(len(reals))]; i = rng.integers(len(real))
                 t, e = real.t[i], np.asarray(real.e[i], float); m = synthetic_noise(t, e, rng)
         span = np.ptp(t)
-        f = f_true + rng.uniform(-0.05, 0.05) / span if positive else negative_freq(f_true, span, rng, exact, binary)
+        f = f_true + rng.uniform(-0.05, 0.05) / span if positive else negative_freq(f_true, span, rng, exact, binary, pulsator)
         t, m, e = thin(np.asarray(t), np.asarray(m, float), np.asarray(e, float), rng)
         t, m, e = augment(t, m, e, rng)
         times.append(t); mags.append(m); errs.append(e); freqs.append(f); labels.append(float(positive))
@@ -331,14 +367,15 @@ class Batches(torch.utils.data.IterableDataset):
     """Endless training batches built in worker processes (the light-curve work is NumPy on
     the CPU; with several workers the GPU no longer waits for it)."""
 
-    def __init__(self, reals, quiet, B, seed):
+    def __init__(self, reals, quiet, B, seed, synth=None, synth_frac=0.0):
         self.reals, self.quiet, self.B, self.seed = reals, quiet, B, seed
+        self.synth, self.synth_frac = synth, synth_frac
 
     def __iter__(self):
         info = torch.utils.data.get_worker_info()
         rng = np.random.default_rng([self.seed, info.id if info else 0])
         while True:
-            yield batch_arrays(self.reals, self.quiet, self.B, rng)
+            yield batch_arrays(self.reals, self.quiet, self.B, rng, self.synth, self.synth_frac)
 
 
 class ThermalGuard:
@@ -367,6 +404,10 @@ def main():
     ap.add_argument("--real", nargs="+", default=["auto"],
                     help="shards of verified real variables; 'auto' = every shard with a *_verified.json")
     ap.add_argument("--quiet", default="vvv_quiet")
+    ap.add_argument("--synth", help="shard of generated light curves (train rows, exact labels) for the injected share")
+    ap.add_argument("--shapes", help="npz shape library (profile, period) for injections, e.g. LC_DDPM profiles")
+    ap.add_argument("--shape-frac", type=float, default=0.0, help="share of injections whose shape comes from --shapes")
+    ap.add_argument("--synth-frac", type=float, default=0.0, help="share of injected-signal examples taken from --synth")
     ap.add_argument("--views", type=float, nargs="+", default=[1.0],
                     help="fold views per candidate; 1 0.5 2 = P with 2P and P/2 side by side")
     ap.add_argument("--steps", type=int, default=60000); ap.add_argument("--batch", type=int, default=256)
@@ -376,6 +417,8 @@ def main():
     ap.add_argument("--width", type=int, default=96); ap.add_argument("--blocks", type=int, default=8)
     ap.add_argument("--hard-eb", type=float, default=0.0, help="share of injections that are near-equal-minima binaries")
     ap.add_argument("--init", help="start from these weights (fine-tuning)")
+    ap.add_argument("--hard-puls", type=float, default=0.0, help="share of a pulsator's negatives at its 2P")
+    ap.add_argument("--hard-puls-src", choices=["synth", "real", "all"], default="synth")
     ap.add_argument("--hard-neg", type=float, default=0.6, help="share of a binary's negatives at its P/2 or 2P")
     ap.add_argument("--encoder", choices=["bins", "points", "former"], default="bins",
                     help="points = learned per-bin encoder; former = transformer over the phase bins (--blocks = layers)")
@@ -387,19 +430,33 @@ def main():
         # every verified shard; benchmarks use only the val/test splits, which training never sees
         a.real = sorted(p.name[:-len("_verified.json")] for p in Path(a.data).glob("*_verified.json"))
     tr_real = [Shard(f"{a.data}/{r}", "train") for r in a.real]
-    va_real = [Shard(f"{a.data}/{r}", "val") for r in a.real]
+    # shards without validation rows (e.g. a train-only synthetic shard) are left out of the fixed
+    # validation set; batch_arrays would otherwise call rng.integers(0) on them
+    va_pairs = [(r, s) for r, s in ((r, Shard(f"{a.data}/{r}", "val")) for r in a.real) if len(s)]
+    va_names, va_real = [r for r, _ in va_pairs], [s for _, s in va_pairs]
     tr_quiet, va_quiet = Shard(f"{a.data}/{a.quiet}", "train"), Shard(f"{a.data}/{a.quiet}", "val")
+    tr_synth = Shard(f"{a.data}/{a.synth}", "train") if a.synth and a.synth_frac > 0 else None
+    print("hard 2P negatives for pulsators:", a.hard_puls, a.hard_puls_src, "| pulsators in synth:",
+          int(tr_synth.pulsator.sum()) if tr_synth is not None else 0, "| in real:", sum(int(r.pulsator.sum()) for r in tr_real), flush=True)
+    print("synth:", a.synth, len(tr_synth) if tr_synth else 0, "frac", a.synth_frac, flush=True)
     print("train real:", {r: len(s) for r, s in zip(a.real, tr_real)}, "quiet", len(tr_quiet),
-          "| val real:", {r: len(s) for r, s in zip(a.real, va_real)}, "quiet", len(va_quiet), flush=True)
+          "| val real:", {r: len(s) for r, s in zip(va_names, va_real)}, "quiet", len(va_quiet), flush=True)
 
-    global VIEWS, QUASI, HARD_EB, HARD_NEG, ENCODER
+    global HARD_PULS, HARD_PULS_SRC
+    global VIEWS, QUASI, HARD_EB, HARD_NEG, ENCODER, SHAPES, SHAPE_FRAC
+    if a.shapes and a.shape_frac > 0:
+        z = np.load(a.shapes); order = np.argsort(z["period"])
+        SHAPES = (z["profile"][order].astype(np.float64), np.log10(z["period"][order]))
+        SHAPE_FRAC = a.shape_frac
+    print("shapes:", a.shapes, 0 if SHAPES is None else len(SHAPES[1]), "frac", SHAPE_FRAC, flush=True)
     VIEWS = tuple(a.views)
     QUASI = a.quasi
     HARD_EB = a.hard_eb
     HARD_NEG = a.hard_neg
+    HARD_PULS, HARD_PULS_SRC = a.hard_puls, a.hard_puls_src
     ENCODER = a.encoder
     json.dump({"views": VIEWS, "width": a.width, "blocks": a.blocks, "quasi": a.quasi, "hard_eb": a.hard_eb, "encoder": a.encoder,
-               "init": a.init}, open(out / "config.json", "w"))
+               "init": a.init, "synth": a.synth, "synth_frac": a.synth_frac, "shapes": a.shapes, "shape_frac": a.shape_frac}, open(out / "config.json", "w"))
     if a.encoder == "points":
         from nn_periodogram.models import PointBinNet
         model = PointBinNet(views=VIEWS, width=a.width, dilations=((1, 2, 4, 8) * 4)[:a.blocks]).to(device)
@@ -418,7 +475,7 @@ def main():
     vrng = np.random.default_rng(999)
     val = [batch(va_real, va_quiet, a.batch, vrng, device) for _ in range(20)]   # fixed validation set
     guard, best, log = ThermalGuard(device), 1e9, []
-    loader = iter(torch.utils.data.DataLoader(Batches(tr_real, tr_quiet, a.batch, a.seed), batch_size=None,
+    loader = iter(torch.utils.data.DataLoader(Batches(tr_real, tr_quiet, a.batch, a.seed, tr_synth, a.synth_frac), batch_size=None,
                                               num_workers=a.workers, prefetch_factor=4 if a.workers else None,
                                               persistent_workers=a.workers > 0))
     t0 = time.time()
